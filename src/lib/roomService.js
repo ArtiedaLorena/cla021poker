@@ -70,7 +70,6 @@ export async function setCardMode(roomId, cardMode) {
     .single()
 
   if (error) throw error
-  console.log('[setCardMode] Guardado en DB:', data?.card_mode)
   return data
 }
 
@@ -287,7 +286,7 @@ export async function revealVotes(roomId) {
     ])
   )
 
-  const { error } = await supabase
+  const { data: revealedRows, error } = await supabase
     .from('rooms')
     .update({
       revealed:      true,
@@ -295,22 +294,70 @@ export async function revealVotes(roomId) {
       timer_running: false,
     })
     .eq('id', roomId)
+    .eq('revealed', false)
+    .select('id')
   if (error) throw error
+  // Otra instancia ya reveló (doble click / timer)
+  if (!revealedRows?.length) return
 
+  let roundId = null
   if (room?.current_story && votes.length > 0) {
-    await supabase.from('rounds').insert({
-      room_id:               roomId,
-      story:                 room.current_story,
-      votes_snapshot:        votesSnapshot,
-      participants_snapshot: participantsSnapshot,
-      average:               result,
-      card_mode:             room.card_mode ?? 'fibonacci',
-    })
+    const { data: inserted, error: roundError } = await supabase
+      .from('rounds')
+      .insert({
+        room_id:               roomId,
+        story:                 room.current_story,
+        votes_snapshot:        votesSnapshot,
+        participants_snapshot: participantsSnapshot,
+        average:               result,
+        card_mode:             room.card_mode ?? 'fibonacci',
+      })
+      .select('id')
+      .single()
+    if (roundError) throw roundError
+    roundId = inserted?.id ?? null
   }
+
+  // Vincular historia activa del backlog con la estimación
+  try {
+    const { data: activeStory } = await supabase
+      .from('stories')
+      .select('id')
+      .eq('room_id', roomId)
+      .eq('status', 'active')
+      .maybeSingle()
+
+    if (activeStory?.id) {
+      await supabase
+        .from('stories')
+        .update({
+          status:         'estimated',
+          final_estimate: result,
+          round_id:       roundId,
+        })
+        .eq('id', activeStory.id)
+    }
+  } catch {
+    // Tabla stories aún no migrada: la ronda igual queda guardada
+  }
+
+  return { average: result, roundId }
 }
 
 export async function resetRound(roomId) {
   await supabase.from('votes').delete().eq('room_id', roomId)
+
+  // Si quedó una historia activa sin estimar, volver a pending
+  try {
+    await supabase
+      .from('stories')
+      .update({ status: 'pending', final_estimate: null, round_id: null })
+      .eq('room_id', roomId)
+      .eq('status', 'active')
+  } catch {
+    // ignore si stories no existe aún
+  }
+
   const { error } = await supabase
     .from('rooms')
     .update({
@@ -323,6 +370,180 @@ export async function resetRound(roomId) {
     })
     .eq('id', roomId)
   if (error) throw error
+}
+
+// ── Stories backlog ───────────────────────────────────────────────────────
+
+export async function getStories(roomId) {
+  const { data, error } = await supabase
+    .from('stories')
+    .select('*')
+    .eq('room_id', roomId)
+    .order('sort_order', { ascending: true })
+    .order('created_at', { ascending: true })
+  if (error) throw error
+  return data || []
+}
+
+export async function addStory(roomId, title) {
+  const trimmed = (title || '').trim()
+  if (!trimmed) throw new Error('El título no puede estar vacío')
+
+  const { data: last } = await supabase
+    .from('stories')
+    .select('sort_order')
+    .eq('room_id', roomId)
+    .order('sort_order', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+
+  const sortOrder = (last?.sort_order ?? -1) + 1
+
+  const { data, error } = await supabase
+    .from('stories')
+    .insert({
+      room_id:    roomId,
+      title:      trimmed,
+      status:     'pending',
+      sort_order: sortOrder,
+    })
+    .select()
+    .single()
+  if (error) throw error
+  return data
+}
+
+export async function addStoriesBulk(roomId, text) {
+  const lines = String(text || '')
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(Boolean)
+
+  if (!lines.length) return []
+
+  const { data: last } = await supabase
+    .from('stories')
+    .select('sort_order')
+    .eq('room_id', roomId)
+    .order('sort_order', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+
+  let sortOrder = (last?.sort_order ?? -1) + 1
+  const rows = lines.map(title => ({
+    room_id:    roomId,
+    title,
+    status:     'pending',
+    sort_order: sortOrder++,
+  }))
+
+  const { data, error } = await supabase
+    .from('stories')
+    .insert(rows)
+    .select()
+  if (error) throw error
+  return data || []
+}
+
+export async function updateStory(storyId, patch) {
+  const updates = {}
+  if (patch.title !== undefined) updates.title = String(patch.title).trim()
+  if (patch.status !== undefined) updates.status = patch.status
+  if (patch.final_estimate !== undefined) updates.final_estimate = patch.final_estimate
+  if (patch.round_id !== undefined) updates.round_id = patch.round_id
+  if (patch.sort_order !== undefined) updates.sort_order = patch.sort_order
+
+  if (updates.title === '') throw new Error('El título no puede estar vacío')
+
+  const { data, error } = await supabase
+    .from('stories')
+    .update(updates)
+    .eq('id', storyId)
+    .select()
+    .single()
+  if (error) throw error
+  return data
+}
+
+export async function deleteStory(storyId) {
+  const { error } = await supabase
+    .from('stories')
+    .delete()
+    .eq('id', storyId)
+  if (error) throw error
+}
+
+export async function reorderStories(roomId, orderedIds) {
+  if (!Array.isArray(orderedIds) || !orderedIds.length) return
+  await Promise.all(
+    orderedIds.map((id, index) =>
+      supabase
+        .from('stories')
+        .update({ sort_order: index })
+        .eq('id', id)
+        .eq('room_id', roomId)
+    )
+  )
+}
+
+export async function skipStory(storyId) {
+  return updateStory(storyId, { status: 'skipped' })
+}
+
+export async function restoreStory(storyId) {
+  return updateStory(storyId, {
+    status: 'pending',
+    final_estimate: null,
+    round_id: null,
+  })
+}
+
+/** Activa una historia del backlog e inicia la ronda (setStory). */
+export async function startStory(roomId, storyId) {
+  const { data: story, error } = await supabase
+    .from('stories')
+    .select('*')
+    .eq('id', storyId)
+    .eq('room_id', roomId)
+    .single()
+  if (error) throw error
+
+  // Cualquier otra activa vuelve a pending
+  await supabase
+    .from('stories')
+    .update({ status: 'pending' })
+    .eq('room_id', roomId)
+    .eq('status', 'active')
+    .neq('id', storyId)
+
+  await supabase
+    .from('stories')
+    .update({ status: 'active', final_estimate: null, round_id: null })
+    .eq('id', storyId)
+
+  await setStory(roomId, story.title)
+  return story
+}
+
+/** Crea historia ad-hoc (sin backlog previo) y la activa. */
+export async function startAdHocStory(roomId, title) {
+  const story = await addStory(roomId, title)
+  await startStory(roomId, story.id)
+  return story
+}
+
+export async function setFinalEstimate(storyId, estimate) {
+  const story = await updateStory(storyId, {
+    final_estimate: estimate,
+    status: 'estimated',
+  })
+  if (story?.round_id) {
+    await supabase
+      .from('rounds')
+      .update({ average: estimate })
+      .eq('id', story.round_id)
+  }
+  return story
 }
 
 export async function startTimer(roomId, duration) {
