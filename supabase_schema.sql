@@ -49,7 +49,21 @@ create table if not exists rounds (
   votes_snapshot  jsonb not null default '{}',
   participants_snapshot jsonb not null default '{}',
   average     text,
+  card_mode   text default 'fibonacci',
   created_at  timestamptz default now()
+);
+
+-- ── Backlog de historias ────────────────────────────────────
+create table if not exists stories (
+  id              uuid primary key default gen_random_uuid(),
+  room_id         uuid not null references rooms(id) on delete cascade,
+  title           text not null,
+  status          text not null default 'pending'
+                    check (status in ('pending', 'active', 'estimated', 'skipped')),
+  sort_order      int not null default 0,
+  final_estimate  text,
+  round_id        uuid references rounds(id) on delete set null,
+  created_at      timestamptz default now()
 );
 
 -- ── Índices ─────────────────────────────────────────────────
@@ -57,6 +71,7 @@ create index if not exists idx_rooms_code on rooms(code);
 create index if not exists idx_participants_room on participants(room_id);
 create index if not exists idx_votes_room on votes(room_id);
 create index if not exists idx_rounds_room on rounds(room_id);
+create index if not exists idx_stories_room_order on stories(room_id, sort_order);
 
 -- ── RLS (Row Level Security) ────────────────────────────────
 -- Habilitamos RLS pero permitimos todo con anon key (app pública)
@@ -64,12 +79,14 @@ alter table rooms        enable row level security;
 alter table participants enable row level security;
 alter table votes        enable row level security;
 alter table rounds       enable row level security;
+alter table stories      enable row level security;
 
 -- Políticas permisivas para usuarios anónimos
 create policy "rooms_all"        on rooms        for all using (true) with check (true);
 create policy "participants_all" on participants for all using (true) with check (true);
 create policy "votes_all"        on votes        for all using (true) with check (true);
 create policy "rounds_all"       on rounds       for all using (true) with check (true);
+create policy "stories_all"      on stories      for all using (true) with check (true);
 
 -- ── Realtime ────────────────────────────────────────────────
 -- Habilitar realtime para las tablas necesarias
@@ -79,6 +96,7 @@ alter publication supabase_realtime add table rooms;
 alter publication supabase_realtime add table participants;
 alter publication supabase_realtime add table votes;
 alter publication supabase_realtime add table rounds;
+alter publication supabase_realtime add table stories;
 
 -- ── Función para limpiar salas viejas (opcional) ────────────
 create or replace function cleanup_old_rooms()

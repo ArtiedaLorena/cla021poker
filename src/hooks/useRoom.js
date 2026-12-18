@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { supabase } from '../lib/supabase.js'
 import * as svc from '../lib/roomService.js'
+import { computeRoundStats, computeSessionStats } from '../lib/estimationStats.js'
 
 export const CARD_MODES = {
   fibonacci: {
@@ -21,6 +22,7 @@ export function useRoom(roomId, userKey, onKicked) {
   const [participants, setParticipants] = useState([])
   const [votes,        setVotes]        = useState([])
   const [rounds,       setRounds]       = useState([])
+  const [stories,      setStories]      = useState([])
   const [loading,      setLoading]      = useState(true)
   const [error,        setError]        = useState(null)
 
@@ -44,7 +46,7 @@ export function useRoom(roomId, userKey, onKicked) {
     if (refreshingRef.current) return
     refreshingRef.current = true
     try {
-      const [roomData, parts, voteData, roundData] = await Promise.all([
+      const [roomData, parts, voteData, roundData, storyData] = await Promise.all([
         supabase
           .from('rooms')
           .select('*')
@@ -57,6 +59,7 @@ export function useRoom(roomId, userKey, onKicked) {
         svc.getParticipants(roomId),
         svc.getVotes(roomId),
         svc.getRounds(roomId),
+        svc.getStories(roomId).catch(() => []),
       ])
 
       if (!isMountedRef.current) return
@@ -64,6 +67,7 @@ export function useRoom(roomId, userKey, onKicked) {
       setParticipants(parts    ?? [])
       setVotes(voteData        ?? [])
       setRounds(roundData      ?? [])
+      setStories(storyData     ?? [])
     } catch (e) {
       if (!isMountedRef.current) return
       setError(e)
@@ -98,6 +102,10 @@ export function useRoom(roomId, userKey, onKicked) {
       )
       .on('postgres_changes',
         { event: '*', schema: 'public', table: 'rounds', filter: `room_id=eq.${roomId}` },
+        () => refresh()
+      )
+      .on('postgres_changes',
+        { event: '*', schema: 'public', table: 'stories', filter: `room_id=eq.${roomId}` },
         () => refresh()
       )
       .subscribe((status) => {
@@ -217,6 +225,26 @@ export function useRoom(roomId, userKey, onKicked) {
     [votes, activeVoterKeys]
   )
 
+  const activeStory = useMemo(
+    () => stories.find(s => s.status === 'active') ?? null,
+    [stories]
+  )
+
+  const nextPendingStory = useMemo(
+    () => stories.find(s => s.status === 'pending') ?? null,
+    [stories]
+  )
+
+  const roundStats = useMemo(
+    () => computeRoundStats(votesMap, resolvedCardMode, activeVoterKeys),
+    [votesMap, resolvedCardMode, activeVoterKeys]
+  )
+
+  const sessionStats = useMemo(
+    () => computeSessionStats(rounds),
+    [rounds]
+  )
+
   return {
     room,
     participants,
@@ -226,6 +254,11 @@ export function useRoom(roomId, userKey, onKicked) {
     votesMap,
     participantsMap,
     rounds,
+    stories,
+    activeStory,
+    nextPendingStory,
+    roundStats,
+    sessionStats,
     loading,
     error,
     isFacilitator,
