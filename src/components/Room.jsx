@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useRoom, CARD_MODES } from '../hooks/useRoom.js'
 import PokerTable from './PokerTable.jsx'
+import StoryBacklog from './StoryBacklog.jsx'
+import SessionStats from './SessionStats.jsx'
 import * as svc from '../lib/roomService.js'
 
 // ── Toast ─────────────────────────────────────────────────────────────────
@@ -107,7 +109,7 @@ function ConfirmModal({ title, body, onConfirm, onCancel }) {
 }
 
 // ── History Panel ─────────────────────────────────────────────────────────
-function HistoryPanel({ rounds, onBack }) {
+function HistoryPanel({ rounds, sessionStats, roomCode, onBack }) {
   const sorted = [...rounds].sort(
     (a, b) => new Date(b.created_at) - new Date(a.created_at)
   )
@@ -125,6 +127,13 @@ function HistoryPanel({ rounds, onBack }) {
         </div>
       </header>
       <div className="panel">
+        <div className="hist-session-wrap">
+          <SessionStats
+            sessionStats={sessionStats}
+            rounds={rounds}
+            roomCode={roomCode}
+          />
+        </div>
         {!sorted.length
           ? <div className="empty-state">
               <span>📋</span>
@@ -204,7 +213,8 @@ function useLocalTimer(timerRunning, timerStartedAt, timerDuration) {
 export default function Room({ roomId, roomCode, userKey, onLeave, onKicked }) {
   const {
     room, participants, voters, spectators,
-    votesMap, rounds, loading,
+    votesMap, rounds, stories, activeStory, nextPendingStory,
+    roundStats, sessionStats, loading,
     isFacilitator, amISpectator, cardMode,
     avg, allAgreed, votedCount, totalCount,
     timerRunning, timerDuration, timerStartedAt,
@@ -223,23 +233,23 @@ export default function Room({ roomId, roomCode, userKey, onLeave, onKicked }) {
   const [modal,         setModal]         = useState(null)
   const [allVotedPulse, setAllVotedPulse] = useState(false)
   const [togglingRole,  setTogglingRole]  = useState(false)
+  const [finalEstimate, setFinalEstimate] = useState('')
+  const [savingEstimate, setSavingEstimate] = useState(false)
 
   const prevVotedCount     = useRef(0)
   const prevRevealed       = useRef(false)
   const autoRevealedRef    = useRef(false)
   const allVotedToastShown = useRef(false)
   const timerDurTimeout    = useRef(null)
+  const linkedStoryIdRef   = useRef(null)
+  const finalEstimatePrefillRef = useRef(false)
 
   const displayTime = useLocalTimer(timerRunning, timerStartedAt, timerDuration)
 
-  // Debug log — borrar cuando confirmes que funciona
+  // Recordar id de la historia activa (sobrevive al pasar a estimated)
   useEffect(() => {
-    if (room) {
-      console.log('[Room] card_mode en DB:', room.card_mode)
-      console.log('[Room] cardMode resuelto:', cardMode)
-      console.log('[Room] cards:', cards)
-    }
-  }, [room?.card_mode, cardMode])
+    if (activeStory?.id) linkedStoryIdRef.current = activeStory.id
+  }, [activeStory?.id])
 
   // FIX: resetear al cambiar revealed O current_story
   useEffect(() => {
@@ -247,6 +257,9 @@ export default function Room({ roomId, roomCode, userKey, onLeave, onKicked }) {
       setMyVote(null)
       autoRevealedRef.current    = false
       allVotedToastShown.current = false
+      finalEstimatePrefillRef.current = false
+      setFinalEstimate('')
+      if (!room.current_story) linkedStoryIdRef.current = null
     }
   }, [room?.revealed, room?.current_story])
 
@@ -257,6 +270,17 @@ export default function Room({ roomId, roomCode, userKey, onLeave, onKicked }) {
   useEffect(() => {
     if (!isFacilitator) setStory('')
   }, [isFacilitator])
+
+  // Prefill estimación final una sola vez al revelar (no pisar tipeo)
+  useEffect(() => {
+    if (!room?.revealed || avg == null) return
+    if (finalEstimatePrefillRef.current) return
+    finalEstimatePrefillRef.current = true
+    const linked = linkedStoryIdRef.current
+      ? stories.find(s => s.id === linkedStoryIdRef.current)
+      : null
+    setFinalEstimate(linked?.final_estimate || String(avg))
+  }, [room?.revealed, avg, stories])
 
   // FIX: inicializar refs cuando lleguen datos reales
   useEffect(() => {
@@ -329,12 +353,33 @@ export default function Room({ roomId, roomCode, userKey, onLeave, onKicked }) {
 
   const startRound = async () => {
     if (!story.trim()) return
+    if (roundActive) {
+      addToast('Ya hay una ronda activa', 'warning')
+      return
+    }
+    const title = story.trim()
     try {
-      await svc.setStory(roomId, story.trim())
+      try {
+        const created = await svc.startAdHocStory(roomId, title)
+        if (created?.id) linkedStoryIdRef.current = created.id
+      } catch {
+        // Fallback si stories no está disponible
+        await svc.setStory(roomId, title)
+      }
       addToast('¡Ronda iniciada!', 'success')
       setStory('')
     } catch {
       addToast('Error al iniciar la ronda', 'error')
+    }
+  }
+
+  const startNextPending = async () => {
+    if (!nextPendingStory || roundActive) return
+    try {
+      await svc.startStory(roomId, nextPendingStory.id)
+      addToast(`Estimando: ${nextPendingStory.title}`, 'success')
+    } catch {
+      addToast('Error al iniciar la siguiente historia', 'error')
     }
   }
 
@@ -346,15 +391,38 @@ export default function Room({ roomId, roomCode, userKey, onLeave, onKicked }) {
     }
   }
 
+  const saveFinalEstimate = async () => {
+    const storyId =
+      linkedStoryIdRef.current ||
+      activeStory?.id ||
+      stories.find(s => s.status === 'estimated' && s.title === room?.current_story)?.id
+
+    if (!storyId || !finalEstimate.trim()) {
+      addToast('No hay historia vinculada para guardar', 'warning')
+      return
+    }
+    setSavingEstimate(true)
+    try {
+      await svc.setFinalEstimate(storyId, finalEstimate.trim())
+      addToast('Estimación final guardada', 'success')
+    } catch {
+      addToast('Error al guardar la estimación', 'error')
+    } finally {
+      setSavingEstimate(false)
+    }
+  }
+
   const newRound = () => {
     setModal({
       title: '¿Nueva ronda?',
-      body: 'Se borrarán todos los votos actuales y la historia.',
+      body: nextPendingStory
+        ? `Se limpia la mesa. Después podés estimar: «${nextPendingStory.title}».`
+        : 'Se borrarán los votos actuales y la historia de la mesa.',
       onConfirm: async () => {
         setModal(null)
         try {
           await svc.resetRound(roomId)
-          addToast('Nueva ronda iniciada', 'info')
+          addToast('Mesa lista para la siguiente historia', 'info')
         } catch {
           addToast('Error al iniciar nueva ronda', 'error')
         }
@@ -516,10 +584,6 @@ export default function Room({ roomId, roomCode, userKey, onLeave, onKicked }) {
     </div>
   )
 
-  if (showHistory) return (
-    <HistoryPanel rounds={rounds} onBack={() => setShowHistory(false)}/>
-  )
-
   // ── Variables derivadas ───────────────────────────────────────────────
   const timerPct    = displayTime / Math.max(timerDur, 1)
   const timerR      = 44
@@ -533,6 +597,18 @@ export default function Room({ roomId, roomCode, userKey, onLeave, onKicked }) {
 
   const roundActive = !!room?.current_story
   const isRevealed  = room?.revealed ?? false
+
+  if (showHistory) return (
+    <>
+      <HistoryPanel
+        rounds={rounds}
+        sessionStats={sessionStats}
+        roomCode={roomCode}
+        onBack={() => setShowHistory(false)}
+      />
+      <ToastContainer toasts={toasts} />
+    </>
+  )
 
   // ── Render ────────────────────────────────────────────────────────────
   return (
@@ -656,31 +732,55 @@ export default function Room({ roomId, roomCode, userKey, onLeave, onKicked }) {
           {/* Historia actual */}
           <div className="lp-section">
             <div className="lp-label">Historia actual</div>
-            {isFacilitator
-              ? <>
-                  <input
-                    className="lp-story-input"
-                    value={story}
-                    onChange={e => setStory(e.target.value)}
-                    placeholder="Escribí la historia a estimar..."
-                    onKeyDown={e => e.key === 'Enter' && startRound()}
-                  />
-                  {!roundActive && story.trim() && (
-                    <button
-                      className="rp-action-btn rp-go"
-                      onClick={startRound}
-                      style={{ marginTop: '.3rem' }}
-                    >
-                      ▶ Iniciar Ronda
-                    </button>
-                  )}
-                </>
-              : <div className="lp-story-display">
-                  {room?.current_story || (
-                    <span className="lp-waiting">Esperando al facilitador…</span>
-                  )}
-                </div>
-            }
+            {roundActive ? (
+              <div className="lp-story-display">
+                {room?.current_story}
+              </div>
+            ) : isFacilitator ? (
+              <>
+                <input
+                  className="lp-story-input"
+                  value={story}
+                  onChange={e => setStory(e.target.value)}
+                  placeholder="Historia rápida (o usá el backlog)…"
+                  onKeyDown={e => e.key === 'Enter' && startRound()}
+                  disabled={!!activeStory}
+                />
+                {story.trim() && (
+                  <button
+                    className="rp-action-btn rp-go"
+                    onClick={startRound}
+                    style={{ marginTop: '.3rem' }}
+                  >
+                    ▶ Iniciar Ronda
+                  </button>
+                )}
+                {nextPendingStory && (
+                  <button
+                    className="rp-action-btn rp-go backlog-next-btn"
+                    onClick={startNextPending}
+                    style={{ marginTop: '.3rem' }}
+                  >
+                    ▶ Estimar siguiente: {nextPendingStory.title}
+                  </button>
+                )}
+              </>
+            ) : (
+              <div className="lp-story-display">
+                <span className="lp-waiting">Esperando al facilitador…</span>
+              </div>
+            )}
+          </div>
+
+          {/* Backlog */}
+          <div className="lp-section">
+            <StoryBacklog
+              roomId={roomId}
+              stories={stories}
+              isFacilitator={isFacilitator}
+              roundActive={roundActive}
+              onToast={addToast}
+            />
           </div>
 
           {/* Cartas — ocultas para espectadores */}
@@ -916,9 +1016,46 @@ export default function Room({ roomId, roomCode, userKey, onLeave, onKicked }) {
           {isFacilitator && (
             <div className="rp-section">
               {isRevealed
-                ? <button className="rp-action-btn rp-new" onClick={newRound}>
-                    ↺ Nueva Ronda
-                  </button>
+                ? <>
+                    <div className="final-estimate">
+                      <div className="rp-label">Estimación final</div>
+                      <div className="final-estimate-row">
+                        <input
+                          className="final-estimate-input"
+                          value={finalEstimate}
+                          onChange={e => setFinalEstimate(e.target.value)}
+                          placeholder={String(avg ?? '')}
+                        />
+                        <button
+                          className="backlog-btn backlog-btn-primary"
+                          onClick={saveFinalEstimate}
+                          disabled={savingEstimate || !finalEstimate.trim()}
+                        >
+                          {savingEstimate ? '…' : 'Guardar'}
+                        </button>
+                      </div>
+                    </div>
+                    <button className="rp-action-btn rp-new" onClick={newRound}>
+                      ↺ Nueva Ronda
+                    </button>
+                    {nextPendingStory && (
+                      <button
+                        className="rp-action-btn rp-go"
+                        onClick={async () => {
+                          try {
+                            await svc.resetRound(roomId)
+                            await svc.startStory(roomId, nextPendingStory.id)
+                            addToast(`Estimando: ${nextPendingStory.title}`, 'success')
+                          } catch {
+                            addToast('Error al pasar a la siguiente', 'error')
+                          }
+                        }}
+                        style={{ marginTop: '.4rem' }}
+                      >
+                        ▶ Siguiente: {nextPendingStory.title}
+                      </button>
+                    )}
+                  </>
                 : <button
                     className={`rp-action-btn rp-reveal ${allVotedPulse ? 'pulse' : ''}`}
                     onClick={reveal}
@@ -952,6 +1089,30 @@ export default function Room({ roomId, roomCode, userKey, onLeave, onKicked }) {
                 <span className="rp-stat-val rp-stat-spectators">
                   {spectators.length}
                 </span>
+              </div>
+            )}
+            {isRevealed && roundStats?.count > 0 && (
+              <div className="rp-extra-stats">
+                {roundStats.median != null && (
+                  <div className="rp-stat-row">
+                    <span className="rp-stat-lbl">Mediana:</span>
+                    <span className="rp-stat-val">{roundStats.median}</span>
+                  </div>
+                )}
+                {roundStats.min != null && (
+                  <div className="rp-stat-row">
+                    <span className="rp-stat-lbl">Rango:</span>
+                    <span className="rp-stat-val">
+                      {roundStats.min}–{roundStats.max}
+                    </span>
+                  </div>
+                )}
+                {roundStats.agreementPct != null && (
+                  <div className="rp-stat-row">
+                    <span className="rp-stat-lbl">Acuerdo:</span>
+                    <span className="rp-stat-val">{roundStats.agreementPct}%</span>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -992,6 +1153,16 @@ export default function Room({ roomId, roomCode, userKey, onLeave, onKicked }) {
               }
             </div>
           )}
+
+          {/* Resumen de sesión */}
+          <div className="rp-section">
+            <SessionStats
+              sessionStats={sessionStats}
+              rounds={rounds}
+              roomCode={roomCode}
+              compact
+            />
+          </div>
 
           {/* Historial rápido */}
           <div className="rp-section rp-hist-section">
